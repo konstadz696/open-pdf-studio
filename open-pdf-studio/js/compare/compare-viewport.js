@@ -36,6 +36,7 @@ import { compareSourceBytes } from './compare-sources.js';
 import { planPair, planTiles, detectionParams, precisionSettings, normalizePrecision, MM_PER_PT, PT_PER_MM } from './detect-plan.js';
 import { pathSegments, classifyPage, vectorComparable } from './vector-diff.js';
 import { createMask, writeInkTile, estimateBackground } from './ink-mask.js';
+import { alignmentConfidence } from './auto-align.js';
 import { alignmentMatrix, multiply, scaling, normalizeAlignment, measureScaleRatio } from './alignment.js';
 import { extractSheetNumber, pageTokens, pairPages, thumbFromDensity } from './page-pairing.js';
 import { createRustCompare, buildRustRequest } from './rust-compare.js';
@@ -263,6 +264,40 @@ export async function renderCompareOverlay(canvasOld, canvasNew, opts, canvasHig
   if (!skipDetection) scheduleChangeDetection(opts);
 
   return { width: canvasNew.width, height: canvasNew.height, scale, capped };
+}
+
+/**
+ * Ink overlap (0..1) of a pair under an alignment: the F-score auto-align
+ * reports as confidence. A sheet without drawing content gives 0.
+ * @param {{oldPath,newPath,oldPage,newPage,alignment:object}} opts
+ */
+export async function computeAlignmentConfidence(opts) {
+  const { oldPath, newPath, oldPage, newPage } = opts;
+  if (!oldPath || !newPath) return 0;
+  const [oldSize, newSize] = await Promise.all([
+    getComparePageSize(oldPath, oldPage),
+    getComparePageSize(newPath, newPage),
+  ]);
+  const plan = planPair(oldSize, newSize);
+  const params = detectionParams(opts.preset || 'line', plan.mmPerPx, opts.precision);
+  const [oldMask, newMask] = await Promise.all([
+    getCompareMask(oldPath, oldPage, plan.pxPerPt, params.threshold),
+    getCompareMask(newPath, newPage, plan.pxPerPt, params.threshold),
+  ]);
+  return alignmentConfidence(oldMask, newMask, normalizeAlignment(opts.alignment), { pxPerPt: plan.pxPerPt, oldSize, newSize });
+}
+
+// Live preview of "Align by points": the picker moves a point on every drag
+// frame; each frame stores the new alignment (which re-renders the overlay
+// through renderCompareOverlay) and asks here for the ink overlap. The newest
+// request wins, an older one is dropped.
+let _confidenceSeq = 0;
+export function scheduleAlignmentConfidence(opts, onResult) {
+  const seq = ++_confidenceSeq;
+  computeAlignmentConfidence(opts).then(
+    (c) => { if (seq === _confidenceSeq) onResult(Number.isFinite(c) ? c : 0); },
+    () => { if (seq === _confidenceSeq) onResult(0); },
+  );
 }
 
 /**

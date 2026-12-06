@@ -75,6 +75,16 @@ import {
   setCompareColourOverlay,
   setCompareOldColour,
   setCompareNewColour,
+  comparePicker,
+  comparePointUndoable,
+  startPointPicker,
+  cancelPointPicker,
+  finishPointPicker,
+  undoPointAlignment,
+  pickPoint,
+  movePickPoint,
+  setPointAlignConfidence,
+  compareCurrentPairKey,
 } from '../../../compare/compare-store.js';
 import { kleurInkt } from '../../../compare/overlay-renderer.js';
 import { startComparePan } from '../../../compare/compare-pan.js';
@@ -82,11 +92,14 @@ import {
   renderCompareSideBySide,
   renderCompareOverlay,
   paintHighlights,
+  scheduleAlignmentConfidence,
   clearCompareDocCache,
   autoPairPages,
   pageNames,
 } from '../../../compare/compare-viewport.js';
 import { alignmentCss, normalizeAlignment } from '../../../compare/alignment.js';
+import { nextPickSide } from '../../../compare/point-align.js';
+import { comparePointPickTool, pickHint, POINT_NAMES } from '../../../compare/point-pick-tool.js';
 import { SENSITIVITY_PRESETS, MM_PER_PT, PRECISION_LEVELS, PRECISION_NAMES } from '../../../compare/detect-plan.js';
 import { indexPairs } from '../../../compare/page-pairing.js';
 import {
@@ -846,6 +859,8 @@ export default function CompareView() {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        // Align by points: Esc first leaves the picker (and drops pending points).
+        if (comparePicker().active) { cancelPointPicker(); return; }
         exitCompare();
         return;
       }
@@ -1034,6 +1049,106 @@ export default function CompareView() {
   const px = (n) => screenPx(n, cssScale());
 
   // Click outside the change list deselects the focused change.
+  // --- Align by points: picking on the two panes, draggable markers --------
+  const pickScale = () => BASE_SCALE * compareZoom();
+  const pickSizes = () => {
+    const n = natural();
+    return {
+      oldSize: { width: n.old.w / BASE_SCALE, height: n.old.h / BASE_SCALE },
+      newSize: { width: n.new.w / BASE_SCALE, height: n.new.h / BASE_SCALE },
+    };
+  };
+  // Client position -> page points of one pane.
+  const pagePoint = (side, clientX, clientY) => {
+    const wrap = side === 'old' ? oldWrapRef : newWrapRef;
+    if (!wrap) return null;
+    const r = wrap.getBoundingClientRect();
+    const k = pickScale();
+    const x = (clientX - r.left) / k;
+    const y = (clientY - r.top) / k;
+    const size = pickSizes()[side === 'old' ? 'oldSize' : 'newSize'];
+    return { x, y, inside: x >= 0 && y >= 0 && x <= size.width && y <= size.height };
+  };
+  // After every change of the four points: the ink overlap of the new
+  // alignment (the same metric auto-align reports; the newest request wins).
+  const measurePointAlign = () => {
+    const p = comparePicker();
+    if (p.points.length < 4 || p.message) return;
+    const key = compareCurrentPairKey();
+    scheduleAlignmentConfidence({
+      oldPath: compareOldPath(), newPath: compareNewPath(),
+      oldPage: compareOldPage(), newPage: compareNewPage(),
+      alignment: compareOffset(), preset: comparePreset(), precision: comparePrecision(),
+    }, (c) => setPointAlignConfidence(key, c));
+  };
+  const [pickNote, setPickNote] = createSignal('');
+  const pickToolCtx = (side) => ({
+    side,
+    expected: () => nextPickSide(comparePicker().points),
+    toPagePoint: (e) => { const q = pagePoint(side, e.clientX, e.clientY); return q && q.inside ? { x: q.x, y: q.y } : null; },
+    pick: (sd, pt) => { const ok = pickPoint(sd, pt, pickSizes()); setPickNote(''); measurePointAlign(); return ok; },
+    cancel: cancelPointPicker,
+    hint: setPickNote,
+  });
+  let pickDown = null;
+  const paneDown = (e, side, pane) => {
+    pickDown = comparePicker().active ? { x: e.clientX, y: e.clientY } : null;
+    startPanDrag(e, pane);
+  };
+  // A click (not a pan drag) on a pane places the next point.
+  const paneClick = (e, side) => {
+    if (!comparePicker().active || !pickDown) return;
+    if (Math.hypot(e.clientX - pickDown.x, e.clientY - pickDown.y) > 4) return;
+    comparePointPickTool.onPointerDown(pickToolCtx(side), { button: 0, clientX: e.clientX, clientY: e.clientY });
+  };
+  const startMarkerDrag = (e, index, side) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const target = e.currentTarget;
+    try { target.setPointerCapture?.(e.pointerId); } catch {}
+    let raf = 0;
+    let last = null;
+    // One alignment, overlay re-render and confidence request per drag frame.
+    const apply = () => {
+      raf = 0;
+      if (!last) return;
+      const q = pagePoint(side, last.x, last.y);
+      if (!q) return;
+      movePickPoint(index, { x: q.x, y: q.y }, pickSizes());
+      measurePointAlign();
+    };
+    const move = (ev) => { last = { x: ev.clientX, y: ev.clientY }; if (!raf) raf = requestAnimationFrame(apply); };
+    const up = () => {
+      if (raf) { cancelAnimationFrame(raf); apply(); }
+      try { target.releasePointerCapture?.(e.pointerId); } catch {}
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  };
+  const pickMarkers = (side) => (
+    <Show when={comparePicker().active}>
+      <For each={side === 'old' ? [0, 2] : [1, 3]}>
+        {(i) => (
+          <Show when={!!comparePicker().points[i]}>
+            <div
+              title={POINT_NAMES[i]}
+              onPointerDown={(e) => startMarkerDrag(e, i, side)}
+              onClick={(e) => e.stopPropagation()}
+              style={`position:absolute; left:${(comparePicker().points[i]?.x ?? 0) * pickScale() - 9}px; top:${(comparePicker().points[i]?.y ?? 0) * pickScale() - 9}px; width:18px; height:18px; z-index:3; box-sizing:border-box; border:2px solid ${i < 2 ? '#dc2626' : '#2563eb'}; border-radius:50%; background:rgba(255,255,255,0.35); cursor:crosshair; touch-action:none; line-height:normal; font-size:10px; font-weight:bold; color:${i < 2 ? '#dc2626' : '#2563eb'};`}
+            >
+              <span style="position:absolute; left:18px; top:-10px; pointer-events:none; background:rgba(255,255,255,0.8); padding:0 2px;">{POINT_NAMES[i]}</span>
+            </div>
+          </Show>
+        )}
+      </For>
+    </Show>
+  );
+
   const handleBodyClick = () => {
     setReportMenu(false);
     setOverlayMenu(false);
@@ -1173,6 +1288,24 @@ export default function CompareView() {
             <input type="checkbox" checked={compareAutoAlign()} onChange={(e) => setCompareAutoAlign(e.currentTarget.checked)} />
             {t('compare.autoAlignEach') || 'Auto'}
           </label>
+          <button
+            class="pref-btn pref-btn-secondary"
+            disabled={compareAlignPending() || comparePicker().active}
+            title="Pick two matching points on the old and new page (old, new, old, new) to align by them"
+            onClick={() => { setPickNote(''); startPointPicker(); }}
+          >
+            Align by points
+          </button>
+          <Show when={comparePicker().active}>
+            <span style="color:#0b5cad;">{comparePicker().message ? '' : (pickNote() || pickHint(comparePicker().points.length))}</span>
+            <Show when={comparePicker().message}><span style="color:#b91c1c;">{comparePicker().message}</span></Show>
+            <For each={comparePicker().warnings}>{(w) => <span style="color:#b45309;">{w}</span>}</For>
+            <button class="pref-btn pref-btn-secondary" disabled={comparePicker().points.length < 4 || !!comparePicker().message} onClick={finishPointPicker}>Done</button>
+            <button class="pref-btn pref-btn-secondary" title="Esc" onClick={cancelPointPicker}>Cancel</button>
+          </Show>
+          <Show when={comparePointUndoable() && !comparePicker().active}>
+            <button class="pref-btn pref-btn-secondary" title="Back to the alignment from before the points" onClick={undoPointAlignment}>Undo points</button>
+          </Show>
           <AlignField label="dx" unit="mm" value={() => compareOffset().dx} onSet={(v) => setCompareOffset({ dx: v })} />
           <AlignField label="dy" unit="mm" value={() => compareOffset().dy} onSet={(v) => setCompareOffset({ dy: v })} />
           <AlignField label={t('compare.rotation') || 'rot'} unit="°" value={() => compareOffset().rotation} onSet={(v) => setCompareOffset({ rotation: v })} />
@@ -1339,7 +1472,8 @@ export default function CompareView() {
                   class="compare-pane compare-pane-old"
                   onScroll={() => syncScroll(oldPaneRef, newPaneRef)}
                   on:mousedown={killMiddleAutoscroll}
-                  onPointerDown={(e) => startPanDrag(e, oldPaneRef)}
+                  onPointerDown={(e) => paneDown(e, 'old', oldPaneRef)}
+                  onClick={(e) => paneClick(e, 'old')}
                   style="flex:1; overflow:auto; overscroll-behavior:contain;"
                 >
                   <div style={`padding:${PANE_PADDING}px; margin:0 auto; width:max-content; line-height:0;`}>
@@ -1347,6 +1481,7 @@ export default function CompareView() {
                         diff overlay share a scaled wrapper so the red/yellow
                         highlights stay pixel-aligned with the render. */}
                     <div style={`position:relative; ${boxStyle(natural().old)}`}>
+                    {pickMarkers('old')}
                     <div
                       ref={oldWrapRef}
                       style={`position:absolute; left:0; top:0; line-height:0; transform:scale(${cssScale()}); transform-origin:0 0;`}
@@ -1373,11 +1508,13 @@ export default function CompareView() {
                   class="compare-pane compare-pane-new"
                   onScroll={() => syncScroll(newPaneRef, oldPaneRef)}
                   on:mousedown={killMiddleAutoscroll}
-                  onPointerDown={(e) => startPanDrag(e, newPaneRef)}
+                  onPointerDown={(e) => paneDown(e, 'new', newPaneRef)}
+                  onClick={(e) => paneClick(e, 'new')}
                   style="flex:1; overflow:auto; overscroll-behavior:contain;"
                 >
                   <div style={`padding:${PANE_PADDING}px; margin:0 auto; width:max-content; line-height:0;`}>
                     <div style={`position:relative; ${boxStyle(natural().new)}`}>
+                    {pickMarkers('new')}
                     <div
                       ref={newWrapRef}
                       style={`position:absolute; left:0; top:0; line-height:0; transform:scale(${cssScale()}); transform-origin:0 0;`}
@@ -1450,16 +1587,18 @@ function ConfidenceBadge(props) {
     if (props.pending()) return '…';
     const i = info();
     if (i.source === 'manual') return props.t('compare.alignManual') || 'manual';
+    if (i.source === 'points') return Number.isFinite(i.confidence) ? `${Math.round(i.confidence * 100)}% ink overlap` : '…';
     if (i.source !== 'auto' || !Number.isFinite(i.confidence)) return '';
     return `${Math.round(i.confidence * 100)}%`;
   };
   const color = () => {
     const c = info().confidence;
-    if (info().source !== 'auto' || !Number.isFinite(c)) return '#555';
+    if ((info().source !== 'auto' && info().source !== 'points') || !Number.isFinite(c)) return '#555';
     return c >= 0.8 ? '#15803d' : c >= 0.5 ? '#b45309' : '#b91c1c';
   };
   const title = () => {
     const i = info();
+    if (i.source === 'points') return 'Aligned by points. Share of the ink that lines up after alignment.';
     if (i.source !== 'auto') return props.t('compare.confidenceHint') || 'Share of the ink that lines up after alignment';
     const m = i.method === 'measure' ? (props.t('compare.alignByMeasure') || 'scale from the measuring scales')
       : i.method === 'identity' ? (props.t('compare.alignNone') || 'already aligned') : (props.t('compare.alignByContent') || 'from the drawing content');

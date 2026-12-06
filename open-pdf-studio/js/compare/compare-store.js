@@ -6,6 +6,7 @@ import { createSignal, batch } from 'solid-js';
 import { state } from '../core/state.js';
 import { normalizeCompareMode } from './split-line.js';
 import { IDENTITY_ALIGNMENT, normalizeAlignment } from './alignment.js';
+import { alignmentFromPoints, nextPickSide, pairsFromPoints } from './point-align.js';
 import { DEFAULT_PRESET, normalizePreset, DEFAULT_PRECISION, normalizePrecision } from './detect-plan.js';
 import { assignPair } from './page-pairing.js';
 import { clearCompareSources } from './compare-sources.js';
@@ -150,11 +151,17 @@ export function compareCurrentPairKey() {
 }
 
 function _loadPairAlignment() {
+  // A picker that is still open belongs to the pair we are leaving.
+  _cancelPickerQuiet();
+  _showPairAlignment();
+}
+
+function _showPairAlignment() {
   const stored = _pairAlign.get(_pairKey(oldPage(), newPage()));
   batch(() => {
     if (stored) {
       setOffset({ ...stored.alignment });
-      setAlignInfoSignal({ source: stored.source, confidence: stored.confidence ?? null, method: stored.method });
+      setAlignInfoSignal({ source: stored.source, confidence: stored.confidence ?? null, method: stored.method, ...(stored.points ? { points: stored.points } : {}) });
       setAlignPendingSignal(false);
     } else {
       setOffset({ ...IDENTITY_ALIGNMENT });
@@ -215,6 +222,140 @@ export function resetCompareAlignment() {
     setAlignInfoSignal({ source: 'manual', confidence: null });
     setAlignPendingSignal(false);
   });
+}
+
+// --- Align by points ---------------------------------------------------
+// Opt-in: auto-align stays the default. The picker collects A1 (old), B1 (new),
+// A2 (old), B2 (new) in page points; every change of the four points stores a
+// provisional alignment (live preview). "Done" keeps it, Esc throws it away,
+// Undo goes back to what the pair had before the picker started.
+const [picker, setPickerSignal] = createSignal({ active: false, points: [], message: '', warnings: [] });
+const [pointUndoable, setPointUndoable] = createSignal(false);
+export { picker as comparePicker, pointUndoable as comparePointUndoable };
+
+let _pickSnapshot = null; // { key, entry, mode } taken when the picker starts
+let _undoSnapshot = null; // the same, kept after "Done" for Undo
+
+function _snapshot() {
+  const key = compareCurrentPairKey();
+  const e = _pairAlign.get(key);
+  return { key, entry: e ? { ...e, alignment: { ...e.alignment }, points: e.points ? { ...e.points } : undefined } : null, mode: mode() };
+}
+
+function _restoreSnapshot(snap, restoreMode) {
+  if (!snap) return;
+  if (snap.entry) _pairAlign.set(snap.key, snap.entry); else _pairAlign.delete(snap.key);
+  batch(() => {
+    if (restoreMode) setMode(snap.mode);
+    if (snap.key === compareCurrentPairKey()) _showPairAlignment();
+  });
+}
+
+function _cancelPickerQuiet() {
+  if (!picker().active) return;
+  const snap = _pickSnapshot;
+  _pickSnapshot = null;
+  setPickerSignal({ active: false, points: [], message: '', warnings: [] });
+  _restoreSnapshot(snap, true);
+}
+
+/** Start picking. Both pages must be visible, so the view switches to side by side. */
+export function startPointPicker() {
+  if (!active() || picker().active) return;
+  _pickSnapshot = _snapshot();
+  _undoSnapshot = null;
+  batch(() => {
+    setPointUndoable(false);
+    setPickerSignal({ active: true, points: [], message: '', warnings: [] });
+    setMode('side');
+  });
+}
+
+/** Esc: leave the mode and drop pending points and the provisional preview. */
+export function cancelPointPicker() {
+  _cancelPickerQuiet();
+}
+
+/** Keep the previewed alignment and leave the mode. */
+export function finishPointPicker() {
+  const p = picker();
+  if (!p.active) return;
+  if (p.points.length < 4) { _cancelPickerQuiet(); return; }
+  _undoSnapshot = _pickSnapshot;
+  const mode0 = _pickSnapshot?.mode;
+  _pickSnapshot = null;
+  batch(() => {
+    setPickerSignal({ active: false, points: [], message: '', warnings: [] });
+    setPointUndoable(!!_undoSnapshot);
+    if (mode0) setMode(mode0);
+  });
+}
+
+/** Undo the last committed point alignment: back to the previous alignment. */
+export function undoPointAlignment() {
+  if (!_undoSnapshot) return;
+  const snap = _undoSnapshot;
+  _undoSnapshot = null;
+  setPointUndoable(false);
+  _restoreSnapshot(snap, false);
+}
+
+function _applyPickedPoints(points, sizes) {
+  const pairs = pairsFromPoints(points);
+  if (!pairs) return;
+  const r = alignmentFromPoints(pairs, sizes.oldSize, sizes.newSize);
+  if (!r.ok) {
+    setPickerSignal({ ...picker(), message: r.message, warnings: [] });
+    return;
+  }
+  const entry = {
+    alignment: normalizeAlignment(r.alignment),
+    source: 'points',
+    confidence: null,
+    points: { a1: { ...pairs.a1 }, b1: { ...pairs.b1 }, a2: { ...pairs.a2 }, b2: { ...pairs.b2 } },
+  };
+  _pairAlign.set(compareCurrentPairKey(), entry);
+  batch(() => {
+    setOffset({ ...entry.alignment });
+    setAlignInfoSignal({ source: 'points', confidence: null, points: entry.points });
+    setAlignPendingSignal(false);
+    setPickerSignal({ ...picker(), message: '', warnings: r.warnings });
+  });
+}
+
+/**
+ * A click on a pane. Returns false when the click is on the wrong pane for the
+ * next point (old, new, old, new).
+ * @param {'old'|'new'} side
+ * @param {{x:number,y:number}} pt page points
+ * @param {{oldSize:object,newSize:object}} sizes page points
+ */
+export function pickPoint(side, pt, sizes) {
+  const p = picker();
+  if (!p.active || nextPickSide(p.points) !== side) return false;
+  const points = [...p.points, { x: pt.x, y: pt.y }];
+  setPickerSignal({ ...p, points, message: '', warnings: [] });
+  if (points.length === 4) _applyPickedPoints(points, sizes);
+  return true;
+}
+
+/** Drag of marker `index` (0..3): called on every drag frame. */
+export function movePickPoint(index, pt, sizes) {
+  const p = picker();
+  if (!p.active || index < 0 || index >= p.points.length) return;
+  const points = p.points.map((q, i) => (i === index ? { x: pt.x, y: pt.y } : q));
+  setPickerSignal({ ...p, points });
+  if (points.length === 4) _applyPickedPoints(points, sizes);
+}
+
+/** Ink overlap of the previewed/stored point alignment, once measured. */
+export function setPointAlignConfidence(key, confidence) {
+  const e = _pairAlign.get(key);
+  if (!e || e.source !== 'points') return;
+  e.confidence = Number.isFinite(confidence) ? confidence : 0;
+  if (key === compareCurrentPairKey()) {
+    setAlignInfoSignal({ source: 'points', confidence: e.confidence, points: e.points });
+  }
 }
 
 export function setCompareAutoAlign(v) {
@@ -411,6 +552,7 @@ export function startCompare({ oldFilePath, newFilePath, mode: m, oldPage: op = 
 }
 
 export function exitCompare() {
+  _cancelPickerQuiet();
   clearCompareSources();
   _pairAlign.clear();
   _cursor = -1;

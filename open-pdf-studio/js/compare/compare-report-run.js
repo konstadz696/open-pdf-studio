@@ -92,6 +92,8 @@ export async function collectReport(o) {
         changes: [...res.changes, ...textOnlyChanges(pageText, p.old, p.new, covered), ...annotations],
         textChanges: pageText,
         alignment: res.alignment,
+        // Align by points: the four picked points, when this pair was aligned that way.
+        alignmentPoints: stored?.points || null,
       });
     }
     o.onProgress?.(pairs.length, pairs.length);

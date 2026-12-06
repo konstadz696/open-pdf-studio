@@ -346,3 +346,22 @@ export function estimateAlignment(oldMask, newMask, opts) {
   const fromMeasure = opts.measureRatio && Math.abs(best.scale / opts.measureRatio - 1) < 0.004;
   return { alignment, confidence, identityConfidence, method: fromMeasure ? 'measure' : 'phase' };
 }
+
+/**
+ * The same ink-overlap F-score that estimateAlignment reports as confidence,
+ * for a given alignment (used by "Align by points"). 0 when either sheet has no
+ * ink; never NaN.
+ * @param {{width:number,height:number,stride:number,data:Uint8Array}} oldMask
+ * @param {{width:number,height:number,stride:number,data:Uint8Array}} newMask
+ * @param {{dx:number,dy:number,rotation:number,scale:number}} alignment
+ * @param {{pxPerPt:number, oldSize:{width:number,height:number}, newSize:{width:number,height:number}}} opts
+ */
+export function alignmentConfidence(oldMask, newMask, alignment, opts) {
+  if (!oldMask || !newMask) return 0;
+  const { pxPerPt, oldSize, newSize } = opts;
+  const maxDim = Math.max(newMask.width, newMask.height, oldMask.width, oldMask.height);
+  const k = Math.max(1, Math.ceil(maxDim / LEVELS[LEVELS.length - 1]));
+  const M = pixelMatrix(alignment, oldSize, newSize, pxPerPt);
+  const score = overlapScore(oldMask, newMask, M, k);
+  return Number.isFinite(score) ? Math.max(0, Math.min(1, score)) : 0;
+}
